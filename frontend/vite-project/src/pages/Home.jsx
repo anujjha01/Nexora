@@ -17,9 +17,17 @@ const postAuthRequest = async (path, body) => {
     try {
       return await api.post(path, body);
     } catch (error) {
-      const retryable = !error.response || [502, 503, 504].includes(error.response.status);
-      if (!retryable || attempt >= authRetryDelays.length) throw error;
-      await new Promise((resolve) => window.setTimeout(resolve, authRetryDelays[attempt]));
+      const status = error.response?.status;
+      const retryable = !error.response || [429, 502, 503, 504].includes(status);
+      const maxRetries = status === 429 ? 2 : authRetryDelays.length;
+      if (!retryable || attempt >= maxRetries) throw error;
+
+      const retryAfter = Number(error.response?.headers?.["retry-after"]);
+      const backoff = authRetryDelays[Math.min(attempt, authRetryDelays.length - 1)];
+      const delay = Number.isFinite(retryAfter) && retryAfter > 0
+        ? Math.max(backoff, Math.min(retryAfter * 1000, 30000))
+        : backoff;
+      await new Promise((resolve) => window.setTimeout(resolve, delay));
     }
   }
 };
@@ -86,6 +94,9 @@ function Home() {
         || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
       if (isMobile) {
         // Mobile browsers and embedded webviews often block popup callbacks.
+        // The app shell otherwise sees the prior logout marker on the return
+        // visit and skips restoring this newly authenticated Firebase user.
+        localStorage.removeItem("nexora-logged-out");
         await signInWithRedirect(auth, googleProvider);
         return;
       }
@@ -107,15 +118,16 @@ function Home() {
         "auth/too-many-requests": "Google temporarily blocked sign-in attempts from this device. Wait a little and try again.",
         "auth/internal-error": "Firebase could not complete Google sign-in. Check that the Google provider is enabled and this site is listed under Firebase Authentication authorized domains.",
       };
-      setLoginError(
-        firebaseMessages[error.code]
-          || backendMessage
-          || (error.code === "ERR_NETWORK"
+      const errorMessage = firebaseMessages[error.code]
+        || backendMessage
+        || (error.response?.status === 429
+          ? "The sign-in service is temporarily busy. Please wait a moment and try again."
+          : error.code === "ERR_NETWORK"
             ? "Nexora could not reach the sign-in service. Please try again, or choose the demo account."
             : error.code
               ? `Google sign-in failed (${error.code}). Please check the Firebase Authentication settings and try again.`
-              : error.message || "Google sign-in could not finish. Please try again.")
-      );
+              : error.message || "Google sign-in could not finish. Please try again.");
+      setLoginError(errorMessage);
     } finally {
       setIsWakingBackend(false);
       setIsSigningIn(false);
@@ -138,7 +150,9 @@ function Home() {
       localStorage.removeItem("nexora-logged-out");
       dispatch(setUseradata(data.user));
     } catch (error) {
-      setLoginError(error.response?.data?.message || error.message || "The demo account could not start. Please try again.");
+      setLoginError(error.response?.status === 429
+        ? "The demo service is temporarily busy. Please wait a moment and try again."
+        : error.response?.data?.message || error.message || "The demo account could not start. Please try again.");
     } finally {
       signInInProgress.current = false;
       setIsSigningIn(false);
